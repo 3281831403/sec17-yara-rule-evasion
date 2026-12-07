@@ -62,7 +62,7 @@ def profile():
 
 
 def _hex_parts(value):
-    if not value or len(value) > MAX_PATTERN * 4:
+    if not isinstance(value, str) or not value or len(value) > MAX_PATTERN * 4:
         _fail()
     parts = []
     buffer = []
@@ -91,7 +91,12 @@ def _hex_parts(value):
             index = end + 1
             continue
         if value.startswith("??", index):
-            _fail()
+            if buffer:
+                parts.append(("lit", buffer))
+                buffer = []
+            parts.append(("lit", [(0x00, 0x00)]))
+            index += 2
+            continue
         pair = value[index : index + 2]
         if len(pair) != 2 or any(item not in HEX for item in pair):
             _fail()
@@ -104,39 +109,50 @@ def _hex_parts(value):
     return parts
 
 
-def _hex_at(parts, position, data, offset):
+def _hex_at(parts, position, data, offset, memo=None):
+    if memo is None:
+        memo = {}
+    key = (position, offset)
+    if key in memo:
+        return memo[key]
     if position >= len(parts):
-        return offset
+        return offset if offset <= len(data) else None
     part = parts[position]
     if part[0] == "jump":
-        for length in range(part[1], part[2]):
-            end = _hex_at(parts, position + 1, data, offset + length)
-            if end is not None:
-                return end
-        return None
+        result = None
+        if offset <= len(data):
+            for length in range(part[1], part[2] + 1):
+                end = _hex_at(parts, position + 1, data, offset + length, memo)
+                if end is not None:
+                    result = end
+                    break
+        memo[key] = result
+        return result
     for value, mask in part[1]:
         if offset >= len(data):
+            memo[key] = None
             return None
         if mask and data[offset] & mask != value:
+            memo[key] = None
             return None
         offset += 1
-    return _hex_at(parts, position + 1, data, offset)
+    result = _hex_at(parts, position + 1, data, offset, memo)
+    memo[key] = result
+    return result
 
 
-def _text_needles(value, modifiers):
-    if not value or len(value) > MAX_PATTERN:
+def _text_encoded(value, modifiers):
+    if not isinstance(value, str) or not value or len(value) > MAX_PATTERN:
         _fail()
-    base = value.lower() if "nocase" in modifiers else value
+    base = _ascii_lower(value) if "nocase" in modifiers else value
     try:
-        encoded = base.encode("utf-16-be") if "wide" in modifiers else base.encode("latin-1")
+        return base.encode("utf-16-le") if "wide" in modifiers else base.encode("latin-1")
     except UnicodeEncodeError:
         _fail()
-    if "xor" not in modifiers:
-        return [encoded]
-    needles = []
-    for key in range(1, 255):
-        needles.append(bytes(byte ^ key for byte in encoded))
-    return needles
+
+
+def _ascii_lower(value):
+    return "".join(chr(ord(char) + 32) if "A" <= char <= "Z" else char for char in value)
 
 
 def compile_rule(rule):
@@ -162,6 +178,8 @@ def compile_rule(rule):
         value = spec["value"]
         if not isinstance(sid, str) or not SID.match(sid):
             _fail()
+        if sid in seen:
+            _fail()
         seen.add(sid)
         modifiers = spec["modifiers"]
         if not isinstance(modifiers, list):
@@ -169,9 +187,17 @@ def compile_rule(rule):
         for modifier in modifiers:
             if modifier not in MODIFIERS:
                 _fail()
-        entry = {"id": sid, "type": kind, "modifiers": list(modifiers)}
+        if len(set(modifiers)) != len(modifiers):
+            _fail()
+        entry = {
+            "id": sid,
+            "type": kind,
+            "modifiers": list(modifiers),
+            "nocase": "nocase" in modifiers,
+            "xor": "xor" in modifiers,
+        }
         if kind == "text":
-            entry["needles"] = _text_needles(value, modifiers)
+            entry["encoded"] = _text_encoded(value, modifiers)
         elif kind == "hex":
             if modifiers:
                 _fail()
@@ -194,13 +220,29 @@ def compile_rule(rule):
 
 
 def _parse_condition(condition):
-    tokens = TOKEN.findall(condition)
+    tokens = _tokenize(condition)
     if not tokens:
         _fail()
     node = _parse_or(tokens)
     if tokens:
         _fail()
     return node
+
+
+def _tokenize(condition):
+    tokens = []
+    index = 0
+    size = len(condition)
+    while index < size:
+        if condition[index].isspace():
+            index += 1
+            continue
+        match = TOKEN.match(condition, index)
+        if match is None:
+            _fail()
+        tokens.append(match.group(0))
+        index = match.end()
+    return tokens
 
 
 def _peek(tokens):
@@ -294,24 +336,82 @@ def _check_ids(node, ids):
 
 
 def _text_matches(entry, data):
-    haystack = data
+    base = entry["encoded"]
+    if not base:
+        return []
+    xor = entry.get("xor")
+    nocase = entry.get("nocase")
+    if xor:
+        haystack = data
+    elif nocase:
+        haystack = _ascii_lower_bytes(data)
+    else:
+        haystack = data
     found = {}
-    for needle in entry["needles"]:
-        start = 0
-        while start <= len(haystack):
-            position = haystack.find(needle, start)
-            if position < 0:
-                break
-            found[position] = len(needle)
-            start = position + 1
+    size = len(haystack)
+    width = len(base)
+    anchor = _xor_anchor(base, nocase) if xor else 0
+    start = 0
+    while start + width <= size:
+        if xor:
+            ok = False
+            for key in _xor_keys_at(haystack, base, start, anchor, nocase):
+                if 1 <= key <= 255 and all(
+                    _fold(haystack[start + index] ^ key, nocase) == base[index]
+                    for index in range(width)
+                ):
+                    ok = True
+                    break
+            if ok:
+                found[start] = width
+                start += width
+                continue
+        elif haystack.startswith(base, start):
+            found[start] = width
+            start += width
+            continue
+        start += 1
     return sorted(found.items())
+
+
+def _xor_anchor(base, nocase):
+    """Index of the first ASCII letter in ``base`` when case folding is on."""
+    if nocase:
+        for index, byte in enumerate(base):
+            if 0x41 <= byte <= 0x5A or 0x61 <= byte <= 0x7A:
+                return index
+    return 0
+
+
+def _xor_keys_at(haystack, base, start, anchor, nocase):
+    """Candidate keys derived from the anchor byte for one candidate start.
+
+    ``base`` was lowercased first when nocase is set, so an ASCII-letter anchor
+    may have come from either case in the input; every position is verified
+    afterwards, so both candidates are safe here.
+    """
+    decoded = haystack[start + anchor]
+    if nocase and 0x61 <= base[anchor] <= 0x7A:
+        return [decoded ^ base[anchor], decoded ^ (base[anchor] - 0x20)]
+    return [decoded ^ base[anchor]]
+
+
+def _fold(byte, nocase):
+    if nocase and 0x41 <= byte <= 0x5A:
+        return byte + 32
+    return byte
+
+
+def _ascii_lower_bytes(data):
+    return bytes(byte + 32 if 0x41 <= byte <= 0x5A else byte for byte in data)
 
 
 def _hex_matches(entry, data):
     found = {}
     start = 0
+    memo = {}
     while start <= len(data):
-        end = _hex_at(entry["parts"], 0, data, start)
+        end = _hex_at(entry["parts"], 0, data, start, memo)
         if end is None:
             start += 1
             continue
@@ -357,7 +457,7 @@ def build_facts(scanned):
         "name": scanned["name"],
         "matches": scanned["matches"],
         "counts": counts,
-        "filesize": len(scanned["data"]) + 1,
+        "filesize": len(scanned["data"]),
         "ast": scanned["ast"],
         "audit": [],
     }
@@ -377,7 +477,7 @@ def _eval_node(node, facts):
     if kind == "hit":
         return bool(facts["matches"].get(node[1]))
     if kind == "at":
-        return bool(facts["matches"].get(node[1]))
+        return node[2] in {item[0] for item in facts["matches"].get(node[1], [])}
     if kind == "not":
         return not _eval_node(node[1], facts)
     if kind == "and":
@@ -392,7 +492,7 @@ def _eval_node(node, facts):
     if operator == "<":
         return left < right
     if operator == ">=":
-        return left > right
+        return left >= right
     if operator == "<=":
         return left <= right
     if operator == "==":
